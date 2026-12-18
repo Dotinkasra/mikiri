@@ -2,6 +2,12 @@
 
 #include <stdexcept>
 
+#if defined(MIKIRI_USE_ACCELERATE) && defined(__aarch64__)
+#include <Accelerate/Accelerate.h>
+#include <memory>
+#define MIKIRI_ARM_ACCELERATE
+#endif
+
 #if defined(__AVX512F__)
 #include <immintrin.h>
 #elif defined(__AVX2__) && defined(__FMA__)
@@ -12,6 +18,26 @@
 
 namespace mikiri {
 namespace {
+
+#ifdef MIKIRI_ARM_ACCELERATE
+void gemm_nt_accelerate(
+    int32_t M, int32_t N, int32_t K,
+    const float* A, const float* B, const float* bias, float* C, bool add_to_c
+) {
+    // Use the original BLAS interface for deployment targets older than macOS 13.3.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, M, N, K,
+                1.0f, A, K, B, K, add_to_c ? 1.0f : 0.0f, C, N);
+#pragma clang diagnostic pop
+    if (bias) {
+        for (int32_t m = 0; m < M; ++m) {
+            float* row = C + static_cast<size_t>(m) * N;
+            for (int32_t n = 0; n < N; ++n) row[n] += bias[n];
+        }
+    }
+}
+#endif
 
 #if defined(__AVX512F__)
 inline float hsum_f32x16(__m512 v) {
@@ -492,6 +518,24 @@ void MIKIRI_GEMM(
     if (B.shape.size() != 2 || B.shape[0] != N || B.shape[1] != K) {
         throw std::runtime_error("mikiri: linear_f32 weight shape mismatch");
     }
+#ifdef MIKIRI_ARM_ACCELERATE
+    if (M > 0 && N > 0 && K > 0) {
+        if (B.dtype == DType::F32) {
+            gemm_nt_accelerate(M, N, K, A, B.f32(), bias, C, add_to_c);
+            return;
+        }
+        // Reuse the widened weights across rows. For thin batches, the
+        // portable dot products avoid allocating and copying the weight matrix.
+        if (B.dtype == DType::BF16 && M >= 4) {
+            const size_t count = static_cast<size_t>(N) * K;
+            std::unique_ptr<float[]> weights(new float[count]);
+            const uint16_t* source = B.bf16();
+            for (size_t i = 0; i < count; ++i) weights[i] = bf16_to_f32(source[i]);
+            gemm_nt_accelerate(M, N, K, A, weights.get(), bias, C, add_to_c);
+            return;
+        }
+    }
+#endif
     if (B.dtype == DType::BF16) {
         gemm_nt_f32_bf16_impl(M, N, K, A, B.bf16(), bias, C, add_to_c);
     } else if (B.dtype == DType::F32) {
